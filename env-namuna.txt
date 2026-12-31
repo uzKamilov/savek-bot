@@ -1,0 +1,10 @@
+# Shu faylni nusxalab, nomini .env qiling
+BOT_TOKEN=
+API_ID=
+API_HASH=
+# Admin Telegram ID lari, vergul bilan
+ADMIN_IDS=
+# Kalit yaratish:
+# python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+SESSION_KEY=
+MAX_MB=2000

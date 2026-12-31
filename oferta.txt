@@ -1,0 +1,25 @@
+OMMAVIY OFERTA (SaveK bot)
+
+Xizmat ko'rsatuvchi: [F.I.Sh. yoki tashkilot nomi]
+Aloqa: [Telegram username yoki telefon]
+
+1. Umumiy qoidalar
+«Qabul qilaman» tugmasini bosish ushbu shartlarga rozilik hisoblanadi.
+
+2. Xizmat
+Bot siz a'zo bo'lgan kanaldagi postni havola orqali Saved Messages'ga saqlaydi. Kontent himoyasi yoqilgan kanallardan saqlanmaydi.
+
+3. Akkaunt va ma'lumotlar
+Akkaunt ulanganda bot serveri unga to'liq kirish huquqini oladi. Sessiya shifrlab saqlanadi va faqat siz so'ragan amallar uchun ishlatiladi. Telegram ID, ismingiz, balans, to'lovlar va yuklashlar soni saqlanadi. 2 bosqichli parol saqlanmaydi. «Uzish» tugmasi sessiyani o'chiradi.
+
+4. To'lov
+To'lov Telegram Stars orqali qilinadi. 1 muvaffaqiyatli post yoki albom = 1 yuklash. Muvaffaqiyatsiz yuklash uchun balans yechilmaydi.
+
+5. Pulni qaytarish
+Ishlatilmagan paket uchun /paysupport orqali murojaat qilinadi. Murojaat [3] ish kunida ko'rib chiqiladi.
+
+6. Foydalanuvchi majburiyatlari
+Faqat o'zingizga ruxsat berilgan materialni shaxsiy foydalanish uchun saqlang. Muallif ruxsatisiz tarqatish taqiqlanadi, javobgarlik foydalanuvchida.
+
+7. Javobgarlik va o'zgarishlar
+Telegram cheklovlari yoki texnik uzilishlar sababli xizmat vaqtincha ishlamasligi mumkin. Qoidalarni buzgan foydalanuvchi bloklanadi. Oferta o'zgarsa, rozilik qayta so'raladi.

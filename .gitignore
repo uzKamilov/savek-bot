@@ -1,0 +1,6 @@
+.env
+savek.db
+__pycache__/
+*.pyc
+test.py
+savek-bot.zip
