@@ -20,8 +20,8 @@ from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButto
 from cryptography.fernet import Fernet
 from telethon import TelegramClient
 from telethon.errors import (FloodWaitError, PasswordHashInvalidError,
-                             PhoneCodeInvalidError, PhoneNumberInvalidError,
-                             SessionPasswordNeededError)
+                             PhoneCodeExpiredError, PhoneCodeInvalidError,
+                             PhoneNumberInvalidError, SessionPasswordNeededError)
 from telethon.sessions import StringSession
 
 BASE = Path(__file__).resolve().parent
@@ -319,15 +319,27 @@ async def phone_login(bot, uid):
                                                 "o'tmagan.")
 
         signed_in = False
-        for _ in range(3):
-            code = await ask(bot, uid, "💬 Telegram'dan kelgan kodni yuboring "
-                                       "(xabarlar orasidan bo'sh joysiz kiriting).")
+        for _ in range(4):
+            raw_code = await ask(bot, uid, "💬 Telegram'dan kelgan kodni yuboring.\n"
+                                          "⚠️ Telegram xavfsizlik tizimi kodni ichida "
+                                          "to'g'ridan-to'g'ri yuborsangiz uni bekor qiladi — "
+                                          "shuning uchun raqamlar orasiga bitta nuqta yoki "
+                                          "bo'sh joy qo'shib yuboring, masalan kod 12345 "
+                                          "bo'lsa: <code>1.2345</code> yoki <code>123 45</code>.")
+            code = re.sub(r"\D", "", raw_code)
+            if not code:
+                await bot.send_message(uid, "Kodda raqam topilmadi, qayta yuboring.")
+                continue
             try:
-                await client.sign_in(phone, code.strip(), phone_code_hash=sent_code.phone_code_hash)
+                await client.sign_in(phone, code, phone_code_hash=sent_code.phone_code_hash)
                 signed_in = True
                 break
             except PhoneCodeInvalidError:
                 await bot.send_message(uid, "Kod noto'g'ri, qayta urining.")
+            except PhoneCodeExpiredError:
+                sent_code = await client.send_code_request(phone)
+                await bot.send_message(uid, "⌛ Kod eskirgan, yangi kod yuborildi. "
+                                            "Tezroq kiriting.")
             except SessionPasswordNeededError:
                 if await ask_password(bot, uid, client):
                     signed_in = True
