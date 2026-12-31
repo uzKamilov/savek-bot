@@ -152,6 +152,7 @@ busy = set()                          # yuklayotgan foydalanuvchilar
 logins = {}                           # uid -> asyncio.Task (login jarayoni)
 pending_text = {}                     # uid -> Future (kod/parol kutish)
 broadcasting = set()                  # xabar matni kutilayotgan adminlar
+editing_oferta = set()                # yangi oferta matni kutilayotgan adminlar
 
 
 def kb(*rows):
@@ -450,7 +451,7 @@ async def paid(m: Message):
 # ---------------- Admin panel ----------------
 ADMIN_KB = kb([("📊 Statistika", "a:stats"), ("👥 Foydalanuvchilar", "a:users")],
               [("💳 To'lovlar", "a:pays"), ("📣 Xabar yuborish", "a:cast")],
-              [("⚙️ Sozlamalar", "a:set")])
+              [("📝 Ofertani tahrirlash", "a:oferta"), ("⚙️ Sozlamalar", "a:set")])
 
 
 @router.message(Command("admin"), F.from_user.id.func(lambda i: i in ADMINS))
@@ -476,7 +477,7 @@ def stats_text():
         f"Qaytarilgan: {v('SELECT SUM(stars) FROM payments WHERE refunded=1')} ⭐")
 
 
-@router.callback_query(F.data.in_({"admin", "a:stats", "a:users", "a:pays", "a:cast", "a:set"}))
+@router.callback_query(F.data.in_({"admin", "a:stats", "a:users", "a:pays", "a:cast", "a:oferta", "a:set"}))
 async def admin_cb(c: CallbackQuery):
     if c.from_user.id not in ADMINS:
         return await c.answer("Ruxsat yo'q", show_alert=True)
@@ -497,6 +498,9 @@ async def admin_cb(c: CallbackQuery):
     elif c.data == "a:cast":
         broadcasting.add(c.from_user.id)
         text = "Hammaga yuboriladigan xabarni yuboring. Bekor qilish: /cancel"
+    elif c.data == "a:oferta":
+        editing_oferta.add(c.from_user.id)
+        text = "Yangi oferta matnini yuboring. Bekor qilish: /cancel"
     else:
         text = (f"⚙️ Bepul limit: {setting('free')}\nPaketlar: {setting('packs')}\n\n"
                 "/setfree 3\n/setpacks 10:25,50:100 (soni:stars)\n/give ID 10\n"
@@ -513,6 +517,7 @@ async def admin_commands(m: Message, bot: Bot):
     try:
         if cmd == "cancel":
             broadcasting.discard(m.from_user.id)
+            editing_oferta.discard(m.from_user.id)
         elif cmd == "setfree":
             set_setting("free", max(0, int(args[0])))
         elif cmd == "setpacks":
@@ -537,7 +542,7 @@ async def admin_commands(m: Message, bot: Bot):
         await m.answer("Format noto'g'ri. Admin panel → Sozlamalar.")
 
 
-# ---------------- Matnlar: parol, broadcast, havola ----------------
+# ---------------- Matnlar: parol, broadcast, oferta, havola ----------------
 @router.message(F.text)
 async def on_text(m: Message, bot: Bot):
     u = ensure_user(m.from_user)
@@ -546,6 +551,10 @@ async def on_text(m: Message, bot: Bot):
     if future and not future.done():
         future.set_result(m.text)
         return await m.delete()
+    if uid in editing_oferta:
+        editing_oferta.discard(uid)
+        (BASE / "oferta.txt").write_text(m.text.strip(), encoding="utf-8")
+        return await m.answer("✅ Oferta yangilandi. Endi foydalanuvchilardan yangi ofertani qabul qilish so'raladi.")
     if uid in broadcasting:
         broadcasting.discard(uid)
         sent = 0
