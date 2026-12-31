@@ -12,7 +12,6 @@ import tempfile
 import time
 from pathlib import Path
 
-import qrcode
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import Command, CommandStart
@@ -21,6 +20,7 @@ from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButto
 from cryptography.fernet import Fernet
 from telethon import TelegramClient
 from telethon.errors import (FloodWaitError, PasswordHashInvalidError,
+                             PhoneCodeInvalidError, PhoneNumberInvalidError,
                              SessionPasswordNeededError)
 from telethon.sessions import StringSession
 
@@ -149,14 +149,27 @@ crypto = None
 MAX_MB = int(os.environ.get("MAX_MB", "2000"))
 slots = asyncio.Semaphore(3)          # bir vaqtda 3 ta yuklash
 busy = set()                          # yuklayotgan foydalanuvchilar
-logins = {}                           # uid -> asyncio.Task (QR kutish)
-passwords = {}                        # uid -> Future (2FA paroli)
+logins = {}                           # uid -> asyncio.Task (login jarayoni)
+pending_text = {}                     # uid -> Future (kod/parol kutish)
 broadcasting = set()                  # xabar matni kutilayotgan adminlar
 
 
 def kb(*rows):
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=t, callback_data=d) for t, d in row] for row in rows])
+
+
+PHONE_RE = re.compile(r"^\+\d{9,15}$")
+
+
+async def ask(bot, uid, text):
+    """Foydalanuvchidan matn kutadi (telefon, kod yoki parol), javobni o'chirib tashlaydi."""
+    await bot.send_message(uid, text)
+    pending_text[uid] = asyncio.get_running_loop().create_future()
+    try:
+        return await asyncio.wait_for(pending_text[uid], 180)
+    finally:
+        pending_text.pop(uid, None)
 
 
 def menu(uid):
@@ -257,7 +270,7 @@ async def balance(c: CallbackQuery):
     await c.answer()
 
 
-# ---------------- Akkaunt ulash (QR) ----------------
+# ---------------- Akkaunt ulash (telefon raqami) ----------------
 @router.callback_query(F.data == "connect")
 async def connect_info(c: CallbackQuery):
     await c.message.answer(
@@ -265,52 +278,64 @@ async def connect_info(c: CallbackQuery):
         "Sessiya shifrlab saqlanadi va faqat siz yuborgan havolalar uchun ishlatiladi, "
         "lekin bot egasiga ishonsangizgina ulang.\n\n"
         "Istalgan payt «Uzish» tugmasi yoki Sozlamalar → Qurilmalar orqali bekor qilasiz.\n"
-        "QR kodni boshqa odamga yubormang.", reply_markup=kb([("✅ Roziman, QR ber", "qr")]))
+        "Kodingizni boshqa odamga aytmang.",
+        reply_markup=kb([("✅ Roziman, boshlash", "phone_login")]))
     await c.answer()
 
 
-@router.callback_query(F.data == "qr")
-async def qr_start(c: CallbackQuery, bot: Bot):
+@router.callback_query(F.data == "phone_login")
+async def phone_login_start(c: CallbackQuery, bot: Bot):
     u = ensure_user(c.from_user)
     await c.answer()
     if u["banned"]:
         return
     if u["id"] in logins:
         return await c.message.answer("Ulash jarayoni allaqachon ketyapti.")
-    task = asyncio.create_task(qr_login(bot, u["id"]))
+    task = asyncio.create_task(phone_login(bot, u["id"]))
     logins[u["id"]] = task
     task.add_done_callback(lambda _: logins.pop(u["id"], None))
 
 
-async def qr_login(bot, uid):
+async def phone_login(bot, uid):
     client = new_client()
     saved = False
     try:
         await client.connect()
-        qr = await client.qr_login()
-        for attempt in range(3):
-            if attempt:
-                await qr.recreate()
-            image = io.BytesIO()
-            qrcode.make(qr.url).save(image, "PNG")
-            sent = await bot.send_photo(
-                uid, BufferedInputFile(image.getvalue(), "qr.png"), protect_content=True,
-                caption="Telegram → Sozlamalar → Qurilmalar → Qurilma ulash. "
-                        "QR ni boshqa ekranda ochib skanerlang.")
+        phone = None
+        for _ in range(3):
+            raw = await ask(bot, uid, "📱 Telefon raqamingizni xalqaro formatda yuboring, "
+                                      "masalan: +998901234567")
+            if PHONE_RE.match(raw.strip()):
+                phone = raw.strip()
+                break
+            await bot.send_message(uid, "Format noto'g'ri, qayta urining.")
+        if not phone:
+            return await bot.send_message(uid, "❌ To'g'ri raqam kiritilmadi, bekor qilindi.")
+
+        try:
+            sent_code = await client.send_code_request(phone)
+        except PhoneNumberInvalidError:
+            return await bot.send_message(uid, "❌ Bunday raqam Telegram'da ro'yxatdan "
+                                                "o'tmagan.")
+
+        signed_in = False
+        for _ in range(3):
+            code = await ask(bot, uid, "💬 Telegram'dan kelgan kodni yuboring "
+                                       "(xabarlar orasidan bo'sh joysiz kiriting).")
             try:
-                await qr.wait(timeout=60)
+                await client.sign_in(phone, code.strip(), phone_code_hash=sent_code.phone_code_hash)
+                signed_in = True
                 break
-            except asyncio.TimeoutError:
-                continue
+            except PhoneCodeInvalidError:
+                await bot.send_message(uid, "Kod noto'g'ri, qayta urining.")
             except SessionPasswordNeededError:
-                await ask_password(bot, uid, client)
+                if await ask_password(bot, uid, client):
+                    signed_in = True
                 break
-            finally:
-                await sent.delete()
-        if not await client.is_user_authorized():
-            return await bot.send_message(uid, "⌛ Vaqt tugadi. Qaytadan urinib ko'ring.")
+        if not signed_in:
+            return await bot.send_message(uid, "❌ Kirish amalga oshmadi, qaytadan urinib ko'ring.")
+
         me = await client.get_me()
-        # QR ni boshqa odamga yuborib akkauntini egallashning oldini oladi
         if me.id != uid:
             await client.log_out()
             return await bot.send_message(uid, "❌ Faqat o'z akkauntingizni ulashingiz mumkin.")
@@ -319,12 +344,11 @@ async def qr_login(bot, uid):
         saved = True
         await bot.send_message(uid, "✅ Ulandi. Endi post havolasini yuboring.")
     except asyncio.TimeoutError:
-        await bot.send_message(uid, "⌛ Parol kutish vaqti tugadi.")
+        await bot.send_message(uid, "⌛ Vaqt tugadi. Qaytadan urinib ko'ring.")
     except Exception:
         log.exception("login xatosi uid=%s", uid)
         await bot.send_message(uid, "❌ Ulashda xato. Keyinroq urinib ko'ring.")
     finally:
-        passwords.pop(uid, None)
         if not saved and client.is_connected():
             try:
                 if await client.is_user_authorized():
@@ -335,16 +359,16 @@ async def qr_login(bot, uid):
 
 
 async def ask_password(bot, uid, client):
-    await bot.send_message(uid, "🔐 2 bosqichli parolingizni yuboring. U saqlanmaydi, "
-                                "xabar darhol o'chiriladi.")
+    """2FA parolini so'raydi; saqlamaydi, faqat shu kirish uchun ishlatadi."""
     for _ in range(3):
-        passwords[uid] = asyncio.get_running_loop().create_future()
-        password = await asyncio.wait_for(passwords[uid], 120)
+        password = await ask(bot, uid, "🔐 2 bosqichli parolingizni yuboring. "
+                                       "U hech qayerga saqlanmaydi.")
         try:
             await client.sign_in(password=password)
-            return
+            return True
         except PasswordHashInvalidError:
             await bot.send_message(uid, "Parol noto'g'ri, qayta yuboring.")
+    return False
 
 
 @router.callback_query(F.data == "disconnect")
@@ -507,7 +531,7 @@ async def admin_commands(m: Message, bot: Bot):
 async def on_text(m: Message, bot: Bot):
     u = ensure_user(m.from_user)
     uid = u["id"]
-    future = passwords.get(uid)
+    future = pending_text.get(uid)
     if future and not future.done():
         future.set_result(m.text)
         return await m.delete()
