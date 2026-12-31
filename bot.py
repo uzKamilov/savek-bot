@@ -236,7 +236,6 @@ async def start(m: Message):
     await m.answer(
         "👋 <b>SaveK</b>\nO'zingiz a'zo bo'lgan kanal postini Saved Messages'ga saqlaydi.\n\n"
         "1. Akkauntni ulang\n2. Post havolasini yuboring\n\n"
-        "Kontent himoyasi yoqilgan kanallardan saqlanmaydi.\n"
         f"Balans: <b>{u['credits']}</b> ta yuklash", reply_markup=menu(u["id"]))
 
 
@@ -616,8 +615,6 @@ async def save_post(uid, session, entity, msg_id, link, status):
         msg = await client.get_messages(chat, ids=msg_id)
         if not msg:
             raise UserError("Xabar topilmadi.")
-        if getattr(chat, "noforwards", False) or msg.noforwards:
-            raise UserError("Bu kanalda kontent himoyasi yoqilgan, saqlab bo'lmaydi.")
         items = [msg]
         if msg.grouped_id:  # albom
             near = await client.get_messages(chat, ids=list(range(max(1, msg_id - 9), msg_id + 10)))
