@@ -1,9 +1,8 @@
-"""SaveK bot: foydalanuvchi o'z akkauntini QR orqali ulaydi va o'zi a'zo bo'lgan
-kanaldagi postni havola bilan Saved Messages'ga saqlaydi. To'lov: Telegram Stars."""
+"""SaveK bot: foydalanuvchi o'z akkauntini ulaydi va o'zi a'zo bo'lgan
+kanaldagi postni havola bilan Saved Messages'ga saqlaydi. To'lov: Karta (chek orqali)."""
 import asyncio
 import hashlib
 import html
-import io
 import logging
 import os
 import re
@@ -15,8 +14,8 @@ from pathlib import Path
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import Command, CommandStart
-from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton,
-                           InlineKeyboardMarkup, LabeledPrice, Message, PreCheckoutQuery)
+from aiogram.types import (CallbackQuery, ChatJoinRequest, InlineKeyboardButton,
+                           InlineKeyboardMarkup, Message)
 from cryptography.fernet import Fernet
 from telethon import TelegramClient
 from telethon.errors import (FloodWaitError, PasswordHashInvalidError,
@@ -50,10 +49,29 @@ CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT, credits INTE
   accepted TEXT);
 CREATE TABLE IF NOT EXISTS payments(charge_id TEXT PRIMARY KEY, user_id INTEGER, stars INTEGER,
   credits INTEGER, refunded INTEGER NOT NULL DEFAULT 0, at INTEGER);
+CREATE TABLE IF NOT EXISTS card_orders(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
+  credits INTEGER, amount INTEGER, status TEXT NOT NULL DEFAULT 'pending', at INTEGER);
 CREATE TABLE IF NOT EXISTS downloads(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
   status TEXT, at INTEGER);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
-INSERT OR IGNORE INTO settings VALUES('free','3'),('packs','10:25,50:100,200:300');
+CREATE TABLE IF NOT EXISTS force_channels(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  chat_id TEXT UNIQUE NOT NULL,
+  title TEXT NOT NULL,
+  link TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'open'
+);
+CREATE TABLE IF NOT EXISTS join_requests(
+  user_id INTEGER NOT NULL,
+  chat_id TEXT NOT NULL,
+  at INTEGER,
+  PRIMARY KEY(user_id, chat_id)
+);
+INSERT OR IGNORE INTO settings VALUES
+  ('free','3'),
+  ('packs','10:10000,50:40000,200:120000'),
+  ('card','8600 0000 0000 0000 (Ism Familiya)'),
+  ('pay_chat','');
 """)
 db.commit()
 
@@ -69,20 +87,21 @@ def one(sql, *args):
 
 
 def setting(key):
-    return one("SELECT value FROM settings WHERE key=?", key)[0]
+    row = one("SELECT value FROM settings WHERE key=?", key)
+    return row[0] if row else ""
 
 
 def set_setting(key, value):
-    q("UPDATE settings SET value=? WHERE key=?", str(value), key)
+    q("INSERT OR REPLACE INTO settings(key, value) VALUES(?, ?)", key, str(value))
 
 
 def parse_packs(text):
-    """'10:25,50:100' -> {10: 25, 50: 100} (yuklash soni: Stars)."""
+    """'10:10000,50:40000' -> {10: 10000, 50: 40000} (yuklash soni: so'm)."""
     packs = {}
     for part in text.split(","):
-        c, s = part.split(":")
+        c, s = part.strip().split(":")
         c, s = int(c), int(s)
-        if c <= 0 or not 1 <= s <= 10000:
+        if c <= 0 or s <= 0:
             raise ValueError("noto'g'ri paket")
         packs[c] = s
     return packs
@@ -91,7 +110,7 @@ def parse_packs(text):
 def ensure_user(u):
     now = int(time.time())
     q("INSERT OR IGNORE INTO users(id,name,credits,joined,seen) VALUES(?,?,?,?,?)",
-      u.id, u.full_name, int(setting("free")), now, now)
+      u.id, u.full_name, int(setting("free") or 0), now, now)
     q("UPDATE users SET name=?, seen=? WHERE id=?", u.full_name, now, u.id)
     return one("SELECT * FROM users WHERE id=?", u.id)
 
@@ -141,7 +160,6 @@ def config():
 
 
 router = Router()
-router.message.filter(F.chat.type == "private")
 BOT_TOKEN = API_HASH = ""
 API_ID = 0
 ADMINS = set()
@@ -151,8 +169,10 @@ slots = asyncio.Semaphore(3)          # bir vaqtda 3 ta yuklash
 busy = set()                          # yuklayotgan foydalanuvchilar
 logins = {}                           # uid -> asyncio.Task (login jarayoni)
 pending_text = {}                     # uid -> Future (kod/parol kutish)
+pending_receipt = {}                  # uid -> (credits, amount) (chek kutilayotganlar)
 broadcasting = set()                  # xabar matni kutilayotgan adminlar
 editing_oferta = set()                # yangi oferta matni kutilayotgan adminlar
+admin_state = {}                      # uid -> holat (masalan: 'setfree', 'add_ch', ...)
 
 
 def kb(*rows):
@@ -175,7 +195,7 @@ async def ask(bot, uid, text):
 
 def menu(uid):
     rows = [[("🔗 Akkaunt ulash", "connect"), ("🔌 Uzish", "disconnect")],
-            [("👤 Balans", "balance"), ("⭐ Sotib olish", "buy")]]
+            [("👤 Balans", "balance"), ("💳 Sotib olish", "buy")]]
     if uid in ADMINS:
         rows.append([("🛠 Admin panel", "admin")])
     return kb(*rows)
@@ -199,22 +219,103 @@ async def show_oferta(bot, uid):
                            reply_markup=kb([("✅ Qabul qilaman", f"accept:{version}")]))
 
 
-async def require_oferta(handler, event, data):
-    """Oferta qabul qilinmaguncha botning boshqa funksiyalari yopiq."""
+# ---------------- Majburiy obuna (ochiq, yopiq, zayafkali) ----------------
+@router.chat_join_request()
+async def on_join_request(req: ChatJoinRequest):
+    """Zayafkali kanalga so'rov yuborilganda bazaga qayd etadi."""
+    q("INSERT OR REPLACE INTO join_requests(user_id, chat_id, at) VALUES(?, ?, ?)",
+      req.from_user.id, str(req.chat.id), int(time.time()))
+
+
+async def get_missing_channels(bot: Bot, uid: int):
+    """Foydalanuvchi hali obuna bo'lmagan (yoki zayafka yubormagan) kanallarni qaytaradi."""
+    if uid in ADMINS:
+        return []
+    channels = db.execute("SELECT * FROM force_channels ORDER BY id").fetchall()
+    if not channels:
+        return []
+    missing = []
+    for ch in channels:
+        chat_id_str = str(ch["chat_id"])
+        # Zayafkali kanal: avval bazada so'rov bor-yo'qligini tekshiramiz
+        if ch["kind"] == "request":
+            if one("SELECT 1 FROM join_requests WHERE user_id=? AND chat_id=?", uid, chat_id_str):
+                continue
+        try:
+            chat_id = int(chat_id_str) if chat_id_str.lstrip("-").isdigit() else chat_id_str
+            member = await bot.get_chat_member(chat_id, uid)
+            if member.status in ("member", "administrator", "creator"):
+                continue
+            if ch["kind"] == "request" and member.status == "restricted":
+                continue
+        except Exception as e:
+            log.warning("obuna tekshirishda xato ch=%s uid=%s: %s", chat_id_str, uid, e)
+            # Agar bot kanalga admin bo'lmasa yoki xato bo'lsa, foydalanuvchini bloklamaslik uchun o'tkazib yuboramiz
+            continue
+        missing.append(ch)
+    return missing
+
+
+def sub_markup(missing):
+    rows = [[InlineKeyboardButton(text=f"➕ {ch['title']}", url=ch["link"])] for ch in missing]
+    rows.append([InlineKeyboardButton(text="✅ Tekshirish", callback_data="check_sub")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def show_sub_prompt(bot: Bot, uid: int, missing):
+    await bot.send_message(
+        uid,
+        "🔒 <b>Botdan foydalanish uchun quyidagi kanallarga obuna bo'ling</b> "
+        "(yoki zayafka yuboring):",
+        reply_markup=sub_markup(missing)
+    )
+
+
+async def require_access(handler, event, data):
+    """Avval oferta, keyin majburiy obuna tekshiriladi."""
     uid = event.from_user.id
     if isinstance(event, Message):
-        allowed = bool(event.successful_payment) or (event.text or "").startswith(
-            ("/terms", "/paysupport"))
+        allowed = (event.text or "").startswith(("/terms", "/paysupport"))
         private = event.chat.type == "private"
-    else:
-        allowed = event.data.startswith("accept:")
+    elif isinstance(event, CallbackQuery):
+        allowed = event.data.startswith(("accept:", "pay_ok:", "pay_no:", "check_sub"))
         private = True
-    if not private or allowed or accepted(uid):
+    else:
         return await handler(event, data)
+
+    if not private or allowed:
+        return await handler(event, data)
+
     ensure_user(event.from_user)
-    await show_oferta(data["bot"], uid)
-    if isinstance(event, CallbackQuery):
-        await event.answer()
+    if not accepted(uid):
+        await show_oferta(data["bot"], uid)
+        if isinstance(event, CallbackQuery):
+            await event.answer()
+        return
+
+    missing = await get_missing_channels(data["bot"], uid)
+    if missing:
+        await show_sub_prompt(data["bot"], uid, missing)
+        if isinstance(event, CallbackQuery):
+            await event.answer("Avval kanallarga obuna bo'ling!", show_alert=True)
+        return
+
+    return await handler(event, data)
+
+
+@router.callback_query(F.data == "check_sub")
+async def check_sub_cb(c: CallbackQuery, bot: Bot):
+    missing = await get_missing_channels(bot, c.from_user.id)
+    if missing:
+        try:
+            await c.message.edit_reply_markup(reply_markup=sub_markup(missing))
+        except Exception:
+            pass
+        return await c.answer("Hali hamma kanallarga obuna bo'lmadingiz!", show_alert=True)
+    await c.message.edit_text("✅ Obuna tasdiqlandi! Botdan foydalanishingiz mumkin.")
+    u = ensure_user(c.from_user)
+    await c.message.answer(f"Balans: <b>{u['credits']}</b> ta yuklash", reply_markup=menu(u["id"]))
+    await c.answer()
 
 
 def new_client(session=""):
@@ -231,7 +332,7 @@ def drop_session(uid):
 
 
 # ---------------- Asosiy buyruqlar ----------------
-@router.message(CommandStart())
+@router.message(CommandStart(), F.chat.type == "private")
 async def start(m: Message):
     u = ensure_user(m.from_user)
     await m.answer(
@@ -240,23 +341,27 @@ async def start(m: Message):
         f"Balans: <b>{u['credits']}</b> ta yuklash", reply_markup=menu(u["id"]))
 
 
-@router.message(Command("terms"))
+@router.message(Command("terms"), F.chat.type == "private")
 async def terms(m: Message):
     await m.answer(oferta()[0][:4000], parse_mode=None)
 
 
 @router.callback_query(F.data.startswith("accept:"))
-async def accept(c: CallbackQuery):
+async def accept(c: CallbackQuery, bot: Bot):
     u = ensure_user(c.from_user)
     if c.data.split(":")[1] != oferta()[1]:
         return await c.answer("Oferta yangilangan, /start bosing.", show_alert=True)
     q("UPDATE users SET accepted=? WHERE id=?", oferta()[1], u["id"])
     await c.message.edit_text("✅ Oferta qabul qilindi.")
-    await c.message.answer(f"Balans: <b>{u['credits']}</b> ta yuklash", reply_markup=menu(u["id"]))
+    missing = await get_missing_channels(bot, u["id"])
+    if missing:
+        await show_sub_prompt(bot, u["id"], missing)
+    else:
+        await c.message.answer(f"Balans: <b>{u['credits']}</b> ta yuklash", reply_markup=menu(u["id"]))
     await c.answer()
 
 
-@router.message(Command("paysupport"))
+@router.message(Command("paysupport"), F.chat.type == "private")
 async def paysupport(m: Message):
     admins = ", ".join(f'<a href="tg://user?id={a}">admin</a>' for a in ADMINS)
     await m.answer(f"To'lov bo'yicha savollar: {admins}. ID: <code>{m.from_user.id}</code>")
@@ -406,55 +511,176 @@ async def disconnect(c: CallbackQuery):
                            "Sessiya bazadan o'chirildi. Sozlamalar → Qurilmalardan ham tekshiring.")
 
 
-# ---------------- To'lov (Telegram Stars) ----------------
+# ---------------- To'lov (Karta / Chek orqali) ----------------
 @router.callback_query(F.data == "buy")
 async def buy(c: CallbackQuery):
     packs = parse_packs(setting("packs"))
     await c.message.answer("Paketni tanlang:", reply_markup=kb(
-        *[[(f"{n} ta yuklash — {s} ⭐", f"pack:{n}")] for n, s in packs.items()]))
+        *[[(f"{n} ta yuklash — {s:,} so'm".replace(",", " "), f"pack:{n}")] for n, s in packs.items()]))
     await c.answer()
 
 
 @router.callback_query(F.data.startswith("pack:"))
-async def invoice(c: CallbackQuery, bot: Bot):
+async def select_pack(c: CallbackQuery):
+    u = ensure_user(c.from_user)
+    if u["banned"]:
+        return await c.answer("Siz bloklangansiz.", show_alert=True)
     n = int(c.data.split(":")[1])
-    stars = parse_packs(setting("packs")).get(n)
+    amount = parse_packs(setting("packs")).get(n)
     await c.answer()
-    if stars:
-        await bot.send_invoice(c.from_user.id, title=f"{n} ta yuklash", description="SaveK balansi",
-                               payload=f"{n}:{stars}", currency="XTR", provider_token="",
-                               prices=[LabeledPrice(label=f"{n} ta yuklash", amount=stars)])
+    if not amount:
+        return await c.message.answer("Paket topilmadi, qaytadan tanlang.")
+    pending_receipt[u["id"]] = (n, amount)
+    card_info = setting("card") or "Karta raqami kiritilmagan"
+    amount_fmt = f"{amount:,}".replace(",", " ")
+    await c.message.answer(
+        f"💳 <b>To'lov ma'lumotlari</b>\n\n"
+        f"Paket: <b>{n} ta yuklash</b>\n"
+        f"Summa: <b>{amount_fmt} so'm</b>\n"
+        f"Karta: <code>{html.escape(card_info)}</code>\n\n"
+        "To'lovni amalga oshirgach, <b>chek rasmini (skrinshot) yoki PDF faylini</b> shu yerga yuboring.",
+        reply_markup=kb([("❌ Bekor qilish", "cancel_pay")]))
 
 
-@router.pre_checkout_query()
-async def pre_checkout(p: PreCheckoutQuery):
-    u = ensure_user(p.from_user)
-    n, stars = map(int, p.invoice_payload.split(":"))
-    ok = not u["banned"] and parse_packs(setting("packs")).get(n) == stars == p.total_amount
-    await p.answer(ok=ok, error_message=None if ok else "Narx o'zgargan, qaytadan tanlang.")
+@router.callback_query(F.data == "cancel_pay")
+async def cancel_pay(c: CallbackQuery):
+    pending_receipt.pop(c.from_user.id, None)
+    await c.message.edit_text("To'lov bekor qilindi.")
+    await c.answer()
 
 
-@router.message(F.successful_payment)
-async def paid(m: Message):
-    ensure_user(m.from_user)
-    p = m.successful_payment
-    n = int(p.invoice_payload.split(":")[0])
+@router.message(F.chat.type == "private", F.photo | F.document)
+async def on_receipt(m: Message, bot: Bot):
+    u = ensure_user(m.from_user)
+    uid = u["id"]
+    order_data = pending_receipt.pop(uid, None)
+    if not order_data:
+        return await m.answer("Avval paketni tanlang.", reply_markup=kb([("💳 Sotib olish", "buy")]))
+    credits_n, amount = order_data
+    cur = q("INSERT INTO card_orders(user_id, credits, amount, status, at) VALUES(?,?,?,'pending',?)",
+            uid, credits_n, amount, int(time.time()))
+    order_id = cur.lastrowid
+
+    pay_chat = setting("pay_chat").strip()
+    targets = [pay_chat] if pay_chat else list(ADMINS)
+    amount_fmt = f"{amount:,}".replace(",", " ")
+    username = f"@{m.from_user.username}" if m.from_user.username else "yo'q"
+    caption = (
+        f"🧾 <b>Yangi to'lov zayavkasi #{order_id}</b>\n\n"
+        f"👤 Foydalanuvchi: {html.escape(m.from_user.full_name)}\n"
+        f"🆔 ID: <code>{uid}</code> | Username: {username}\n"
+        f"📦 Paket: <b>{credits_n} ta yuklash</b>\n"
+        f"💰 Summa: <b>{amount_fmt} so'm</b>"
+    )
+    markup = kb([("✅ Tasdiqlash", f"pay_ok:{order_id}"), ("❌ Rad etish", f"pay_no:{order_id}")])
+
+    sent_any = False
+    for target in targets:
+        try:
+            chat_id = int(target) if str(target).lstrip("-").isdigit() else target
+            if m.photo:
+                await bot.send_photo(chat_id, m.photo[-1].file_id, caption=caption, reply_markup=markup)
+            else:
+                await bot.send_document(chat_id, m.document.file_id, caption=caption, reply_markup=markup)
+            sent_any = True
+        except Exception:
+            log.exception("chek yuborishda xato target=%s", target)
+
+    if sent_any:
+        await m.answer(f"✅ Chekingiz (#{order_id}) adminga yuborildi. Tasdiqlangach balansingizga {credits_n} ta yuklash qo'shiladi.")
+    else:
+        await m.answer("❌ Chekni yuborishda texnik xato yuz berdi. Admin bilan bog'laning (/paysupport).")
+
+
+@router.callback_query(F.data.startswith(("pay_ok:", "pay_no:")))
+async def handle_payment_decision(c: CallbackQuery, bot: Bot):
+    if c.from_user.id not in ADMINS:
+        return await c.answer("Ruxsat yo'q", show_alert=True)
+    action, oid_str = c.data.split(":")
+    order_id = int(oid_str)
     with db:
-        new = db.execute("INSERT OR IGNORE INTO payments(charge_id,user_id,stars,credits,at) "
-                         "VALUES(?,?,?,?,?)", (p.telegram_payment_charge_id, m.from_user.id,
-                                               p.total_amount, n, int(time.time()))).rowcount
-        if new:
-            db.execute("UPDATE users SET credits=credits+? WHERE id=?", (n, m.from_user.id))
-    await m.answer(f"✅ Balansga {n} ta yuklash qo'shildi.")
+        row = db.execute("SELECT * FROM card_orders WHERE id=?", (order_id,)).fetchone()
+        if not row:
+            return await c.answer("Zayavka topilmadi.", show_alert=True)
+        if row["status"] != "pending":
+            return await c.answer(f"Allaqachon ko'rib chiqilgan: {row['status']}", show_alert=True)
+        new_status = "approved" if action == "pay_ok" else "rejected"
+        db.execute("UPDATE card_orders SET status=? WHERE id=?", (new_status, order_id))
+        if new_status == "approved":
+            db.execute("UPDATE users SET credits=credits+? WHERE id=?", (row["credits"], row["user_id"]))
+
+    old_caption = c.message.caption or c.message.text or ""
+    badge = "✅ TASDIQLANDI" if new_status == "approved" else "❌ RAD ETILDI"
+    admin_tag = html.escape(c.from_user.full_name)
+    new_text = f"{old_caption}\n\n<b>{badge}</b> ({admin_tag})"
+    try:
+        if c.message.caption is not None:
+            await c.message.edit_caption(caption=new_text, reply_markup=None)
+        else:
+            await c.message.edit_text(text=new_text, reply_markup=None)
+    except Exception:
+        pass
+
+    try:
+        if new_status == "approved":
+            await bot.send_message(
+                row["user_id"],
+                f"✅ To'lovingiz (#{order_id}) tasdiqlandi! Balansingizga <b>{row['credits']}</b> ta yuklash qo'shildi."
+            )
+        else:
+            await bot.send_message(
+                row["user_id"],
+                f"❌ To'lovingiz (#{order_id}) rad etildi. Savollar bo'lsa: /paysupport"
+            )
+    except Exception:
+        pass
+    await c.answer(badge)
 
 
-# ---------------- Admin panel ----------------
-ADMIN_KB = kb([("📊 Statistika", "a:stats"), ("👥 Foydalanuvchilar", "a:users")],
-              [("💳 To'lovlar", "a:pays"), ("📣 Xabar yuborish", "a:cast")],
-              [("📝 Ofertani tahrirlash", "a:oferta"), ("⚙️ Sozlamalar", "a:set")])
+# ---------------- Admin panel (tugmalar bilan) ----------------
+ADMIN_KB = kb(
+    [("📊 Statistika", "a:stats"), ("👥 Foydalanuvchilar", "a:users")],
+    [("💳 To'lovlar", "a:pays"), ("📣 Xabar yuborish", "a:cast")],
+    [("📢 Majburiy obuna", "a:fsub"), ("📝 Ofertani tahrirlash", "a:oferta")],
+    [("⚙️ Sozlamalar", "a:set")]
+)
+
+SETTINGS_KB = kb(
+    [("🎁 Bepul limit", "as:free"), ("📦 Paketlar", "as:packs")],
+    [("💳 Karta", "as:card"), ("🧾 Cheklar kanali", "as:paychat")],
+    [("➕ Balans berish", "as:give")],
+    [("🚫 Bloklash", "as:ban"), ("✅ Blokdan ochish", "as:unban")],
+    [("⬅️ Orqaga", "admin")]
+)
+
+CANCEL_ADMIN_KB = kb([("❌ Bekor qilish", "a:cancel")])
 
 
-@router.message(Command("admin"), F.from_user.id.func(lambda i: i in ADMINS))
+def fsub_kb():
+    channels = db.execute("SELECT * FROM force_channels ORDER BY id").fetchall()
+    rows = []
+    kind_icon = {"open": "🌐", "closed": "🔒", "request": "📨"}
+    for ch in channels:
+        icon = kind_icon.get(ch["kind"], "📢")
+        rows.append([(f"{icon} {ch['title']} (🗑 o'chirish)", f"fsub_del:{ch['id']}")])
+    rows.append([("➕ Kanal qo'shish", "fsub_add")])
+    rows.append([("⬅️ Orqaga", "admin")])
+    return kb(*rows)
+
+
+def fsub_text():
+    channels = db.execute("SELECT * FROM force_channels ORDER BY id").fetchall()
+    if not channels:
+        return "📢 <b>Majburiy obuna kanallari</b>\n\nHozircha kanal qo'shilmagan."
+    kind_label = {"open": "Ochiq", "closed": "Yopiq", "request": "Zayafkali"}
+    lines = ["📢 <b>Majburiy obuna kanallari</b>\n"]
+    for ch in channels:
+        lines.append(f"• <b>{html.escape(ch['title'])}</b> ({kind_label.get(ch['kind'], ch['kind'])}) — <code>{ch['chat_id']}</code>")
+    lines.append("\nO'chirish uchun kanal tugmasini bosing.")
+    return "\n".join(lines)
+
+
+@router.message(Command("admin"), F.chat.type == "private", F.from_user.id.func(lambda i: i in ADMINS))
 async def admin_cmd(m: Message):
     await m.answer("🛠 Admin panel", reply_markup=ADMIN_KB)
 
@@ -472,57 +698,151 @@ def stats_text():
         f"Yuklashlar: {v('SELECT COUNT(*) FROM downloads WHERE status=?', 'ok')}\n"
         f"Yuklashlar (24 soat): {v('SELECT COUNT(*) FROM downloads WHERE status=? AND at>?', 'ok', day)}\n"
         f"Xatolar: {v('SELECT COUNT(*) FROM downloads WHERE status=?', 'fail')}\n\n"
-        f"Tushum: {v('SELECT SUM(stars) FROM payments WHERE refunded=0')} ⭐\n"
-        f"Tushum (24 soat): {v('SELECT SUM(stars) FROM payments WHERE refunded=0 AND at>?', day)} ⭐\n"
-        f"Qaytarilgan: {v('SELECT SUM(stars) FROM payments WHERE refunded=1')} ⭐")
+        f"Karta tushumi: {v('SELECT SUM(amount) FROM card_orders WHERE status=?', 'approved'):,} so'm\n"
+        f"Karta tushumi (24 soat): {v('SELECT SUM(amount) FROM card_orders WHERE status=? AND at>?', 'approved', day):,} so'm\n"
+        f"Kutilayotgan zayavkalar: {v('SELECT COUNT(*) FROM card_orders WHERE status=?', 'pending')}".replace(",", " "))
 
 
-@router.callback_query(F.data.in_({"admin", "a:stats", "a:users", "a:pays", "a:cast", "a:oferta", "a:set"}))
+@router.callback_query(F.data.in_({"admin", "a:stats", "a:users", "a:pays", "a:cast", "a:oferta", "a:set", "a:fsub", "a:cancel"}))
 async def admin_cb(c: CallbackQuery):
-    if c.from_user.id not in ADMINS:
+    uid = c.from_user.id
+    if uid not in ADMINS:
         return await c.answer("Ruxsat yo'q", show_alert=True)
+    if c.data == "a:cancel":
+        broadcasting.discard(uid)
+        editing_oferta.discard(uid)
+        admin_state.pop(uid, None)
+        await c.message.edit_text("Bekor qilindi.", reply_markup=ADMIN_KB)
+        return await c.answer()
     if c.data == "admin":
-        text = "🛠 Admin panel"
+        text, markup = "🛠 Admin panel", ADMIN_KB
     elif c.data == "a:stats":
-        text = stats_text()
+        text, markup = stats_text(), ADMIN_KB
     elif c.data == "a:users":
         rows = db.execute("SELECT * FROM users ORDER BY seen DESC LIMIT 15").fetchall()
         text = "👥 Oxirgi faollar:\n" + "\n".join(
             f"<code>{r['id']}</code> {html.escape(r['name'][:20])} | {r['credits']} ta"
             f"{' | 🚫' if r['banned'] else ''}" for r in rows)
+        markup = ADMIN_KB
     elif c.data == "a:pays":
-        rows = db.execute("SELECT * FROM payments ORDER BY at DESC LIMIT 10").fetchall()
-        text = "💳 Oxirgi to'lovlar:\n" + ("\n".join(
-            f"<code>{r['user_id']}</code> {r['stars']}⭐ {'(qaytarilgan)' if r['refunded'] else ''}\n"
-            f"<code>{r['charge_id']}</code>" for r in rows) or "yo'q")
+        rows = db.execute("SELECT * FROM card_orders ORDER BY at DESC LIMIT 10").fetchall()
+        text = "💳 Oxirgi karta zayavkalari:\n" + ("\n".join(
+            f"#{r['id']} | <code>{r['user_id']}</code> | {r['credits']} ta | {r['amount']} so'm | {r['status']}"
+            for r in rows) or "yo'q")
+        markup = ADMIN_KB
     elif c.data == "a:cast":
-        broadcasting.add(c.from_user.id)
-        text = "Hammaga yuboriladigan xabarni yuboring. Bekor qilish: /cancel"
+        broadcasting.add(uid)
+        text, markup = "Hammaga yuboriladigan xabarni yuboring.", CANCEL_ADMIN_KB
     elif c.data == "a:oferta":
-        editing_oferta.add(c.from_user.id)
-        text = "Yangi oferta matnini yuboring. Bekor qilish: /cancel"
+        editing_oferta.add(uid)
+        text, markup = "Yangi oferta matnini yuboring.", CANCEL_ADMIN_KB
+    elif c.data == "a:fsub":
+        text, markup = fsub_text(), fsub_kb()
     else:
-        text = (f"⚙️ Bepul limit: {setting('free')}\nPaketlar: {setting('packs')}\n\n"
-                "/setfree 3\n/setpacks 10:25,50:100 (soni:stars)\n/give ID 10\n"
-                "/ban ID\n/unban ID\n/refund CHARGE_ID")
-    await c.message.answer(text, reply_markup=ADMIN_KB)
+        text = (f"⚙️ <b>Sozlamalar</b>\n"
+                f"Bepul limit: <b>{setting('free')}</b>\n"
+                f"Paketlar: <code>{setting('packs')}</code>\n"
+                f"Karta: <code>{html.escape(setting('card'))}</code>\n"
+                f"Cheklar kanali: <code>{setting('pay_chat') or 'adminlarga (shaxsiy)'}</code>\n\n"
+                "O'zgartirish uchun kerakli tugmani bosing:")
+        markup = SETTINGS_KB
+    await c.message.answer(text, reply_markup=markup)
     await c.answer()
 
 
-@router.message(Command("setfree", "setpacks", "give", "ban", "unban", "refund", "cancel"),
+@router.callback_query(F.data.startswith("as:"))
+async def admin_setting_btn(c: CallbackQuery):
+    uid = c.from_user.id
+    if uid not in ADMINS:
+        return await c.answer("Ruxsat yo'q", show_alert=True)
+    key = c.data.split(":")[1]
+    prompts = {
+        "free": "🎁 Yangi foydalanuvchilar uchun bepul yuklash sonini yuboring (masalan: <code>3</code>):",
+        "packs": "📦 Paketlarni <code>soni:so'm</code> ko'rinishida yuboring (masalan: <code>10:10000,50:40000</code>):",
+        "card": "💳 Karta raqami va ism-familiyani yuboring (masalan: <code>8600 1234 5678 9012 (Ali Valiyev)</code>):",
+        "paychat": "🧾 Cheklar tushadigan kanal ID si (<code>-100...</code>) yoki <code>@username</code> yuboring.\n"
+                   "Adminlarga shaxsiy borishi uchun <code>0</code> yuboring.",
+        "give": "➕ Foydalanuvchi ID si va qo'shiladigan miqdorni yuboring (masalan: <code>123456789 10</code>):",
+        "ban": "🚫 Bloklanadigan foydalanuvchi ID sini yuboring:",
+        "unban": "✅ Blokdan ochiladigan foydalanuvchi ID sini yuboring:",
+    }
+    admin_state[uid] = key
+    await c.message.answer(prompts[key], reply_markup=CANCEL_ADMIN_KB)
+    await c.answer()
+
+
+@router.callback_query(F.data == "fsub_add")
+async def fsub_add_cb(c: CallbackQuery):
+    if c.from_user.id not in ADMINS:
+        return await c.answer("Ruxsat yo'q", show_alert=True)
+    await c.message.answer(
+        "Qanday kanal qo'shmoqchisiz? Turini tanlang:",
+        reply_markup=kb(
+            [("🌐 Ochiq kanal (@username)", "fsub_kind:open")],
+            [("🔒 Yopiq kanal (invite havola)", "fsub_kind:closed")],
+            [("📨 Zayafkali kanal (so'rov bilan)", "fsub_kind:request")],
+            [("❌ Bekor qilish", "a:cancel")]
+        )
+    )
+    await c.answer()
+
+
+@router.callback_query(F.data.startswith("fsub_kind:"))
+async def fsub_kind_cb(c: CallbackQuery):
+    uid = c.from_user.id
+    if uid not in ADMINS:
+        return await c.answer("Ruxsat yo'q", show_alert=True)
+    kind = c.data.split(":")[1]
+    admin_state[uid] = f"fsub_add:{kind}"
+    if kind == "open":
+        text = "🌐 Ochiq kanal <code>@username</code> yoki ID sini yuboring (bot kanalda admin bo'lsin):"
+    elif kind == "closed":
+        text = ("🔒 Yopiq kanal ID si va taklif havolasini yuboring.\n"
+                "Format: <code>-1001234567890 https://t.me/+abcdef</code>\n"
+                "(Bot kanalda admin bo'lishi shart.)")
+    else:
+        text = ("📨 Zayafkali kanal ID si va so'rov havolasini yuboring.\n"
+                "Format: <code>-1001234567890 https://t.me/+abcdef</code>\n"
+                "(Bot kanalda admin bo'lishi va zayafkalarni ko'rish huquqiga ega bo'lishi shart.)")
+    await c.message.answer(text, reply_markup=CANCEL_ADMIN_KB)
+    await c.answer()
+
+
+@router.callback_query(F.data.startswith("fsub_del:"))
+async def fsub_del_cb(c: CallbackQuery):
+    if c.from_user.id not in ADMINS:
+        return await c.answer("Ruxsat yo'q", show_alert=True)
+    cid = int(c.data.split(":")[1])
+    q("DELETE FROM force_channels WHERE id=?", cid)
+    await c.message.edit_text(fsub_text(), reply_markup=fsub_kb())
+    await c.answer("O'chirildi ✅")
+
+
+@router.message(Command("setfree", "setpacks", "setcard", "setpaychat", "give", "ban", "unban", "cancel"),
+                F.chat.type == "private",
                 F.from_user.id.func(lambda i: i in ADMINS))
-async def admin_commands(m: Message, bot: Bot):
-    cmd, *args = m.text.split()
-    cmd = cmd[1:].split("@")[0]
+async def admin_commands(m: Message):
+    parts = m.text.split(maxsplit=1)
+    cmd = parts[0][1:].split("@")[0]
+    rest = parts[1].strip() if len(parts) > 1 else ""
+    args = rest.split()
     try:
         if cmd == "cancel":
             broadcasting.discard(m.from_user.id)
             editing_oferta.discard(m.from_user.id)
+            admin_state.pop(m.from_user.id, None)
+            pending_receipt.pop(m.from_user.id, None)
         elif cmd == "setfree":
             set_setting("free", max(0, int(args[0])))
         elif cmd == "setpacks":
             parse_packs(args[0])
             set_setting("packs", args[0])
+        elif cmd == "setcard":
+            if not rest:
+                raise ValueError("karta bo'sh")
+            set_setting("card", rest)
+        elif cmd == "setpaychat":
+            set_setting("pay_chat", "" if rest == "0" else rest)
         elif cmd == "give":
             if not q("UPDATE users SET credits=MAX(0,credits+?) WHERE id=?",
                      int(args[1]), int(args[0])).rowcount:
@@ -530,30 +850,91 @@ async def admin_commands(m: Message, bot: Bot):
         elif cmd in ("ban", "unban"):
             if not q("UPDATE users SET banned=? WHERE id=?", int(cmd == "ban"), int(args[0])).rowcount:
                 return await m.answer("Foydalanuvchi topilmadi.")
-        elif cmd == "refund":
-            p = one("SELECT * FROM payments WHERE charge_id=? AND refunded=0", args[0])
-            if not p:
-                return await m.answer("To'lov topilmadi yoki qaytarilgan.")
-            await bot.refund_star_payment(p["user_id"], p["charge_id"])
-            q("UPDATE payments SET refunded=1 WHERE charge_id=?", p["charge_id"])
-            q("UPDATE users SET credits=MAX(0,credits-?) WHERE id=?", p["credits"], p["user_id"])
         await m.answer("✅ Bajarildi")
     except (IndexError, ValueError):
         await m.answer("Format noto'g'ri. Admin panel → Sozlamalar.")
 
 
-# ---------------- Matnlar: parol, broadcast, oferta, havola ----------------
-@router.message(F.text)
+# ---------------- Matnlar: parol, admin holat, broadcast, oferta, havola ----------------
+@router.message(F.chat.type == "private", F.text)
 async def on_text(m: Message, bot: Bot):
     u = ensure_user(m.from_user)
     uid = u["id"]
+    raw_text = m.text.strip()
+    if raw_text == "/cancel":
+        pending_receipt.pop(uid, None)
+        broadcasting.discard(uid)
+        editing_oferta.discard(uid)
+        admin_state.pop(uid, None)
+        return await m.answer("Bekor qilindi.", reply_markup=menu(uid))
+
     future = pending_text.get(uid)
     if future and not future.done():
         future.set_result(m.text)
         return await m.delete()
+
+    # Admin tugmalari orqali kiritilgan qiymatlarni qayta ishlash
+    if uid in ADMINS and uid in admin_state:
+        state = admin_state.pop(uid)
+        try:
+            if state == "free":
+                set_setting("free", max(0, int(raw_text)))
+                return await m.answer("✅ Bepul limit yangilandi.", reply_markup=SETTINGS_KB)
+            if state == "packs":
+                parse_packs(raw_text)
+                set_setting("packs", raw_text)
+                return await m.answer("✅ Paketlar yangilandi.", reply_markup=SETTINGS_KB)
+            if state == "card":
+                set_setting("card", raw_text)
+                return await m.answer("✅ Karta ma'lumotlari yangilandi.", reply_markup=SETTINGS_KB)
+            if state == "paychat":
+                set_setting("pay_chat", "" if raw_text == "0" else raw_text)
+                return await m.answer("✅ Cheklar kanali yangilandi.", reply_markup=SETTINGS_KB)
+            if state == "give":
+                tid, amount_c = map(int, raw_text.split())
+                if not q("UPDATE users SET credits=MAX(0,credits+?) WHERE id=?", amount_c, tid).rowcount:
+                    return await m.answer("Foydalanuvchi topilmadi.", reply_markup=SETTINGS_KB)
+                return await m.answer(f"✅ {tid} balansiga {amount_c} ta yuklash qo'shildi.", reply_markup=SETTINGS_KB)
+            if state in ("ban", "unban"):
+                tid = int(raw_text)
+                if not q("UPDATE users SET banned=? WHERE id=?", int(state == "ban"), tid).rowcount:
+                    return await m.answer("Foydalanuvchi topilmadi.", reply_markup=SETTINGS_KB)
+                msg_b = "bloklandi" if state == "ban" else "blokdan ochildi"
+                return await m.answer(f"✅ {tid} {msg_b}.", reply_markup=SETTINGS_KB)
+            if state.startswith("fsub_add:"):
+                kind = state.split(":")[1]
+                parts = raw_text.split(maxsplit=1)
+                chat_ref = parts[0]
+                invite_link = parts[1].strip() if len(parts) > 1 else ""
+                chat_id_arg = int(chat_ref) if chat_ref.lstrip("-").isdigit() else chat_ref
+                try:
+                    chat = await bot.get_chat(chat_id_arg)
+                    title = chat.title or str(chat.id)
+                    cid_store = str(chat.id)
+                    if not invite_link:
+                        if chat.username:
+                            invite_link = f"https://t.me/{chat.username}"
+                        else:
+                            invite_link = await bot.export_chat_invite_link(chat.id)
+                except Exception as e:
+                    log.warning("kanal olishda xato: %s", e)
+                    if not invite_link:
+                        return await m.answer(
+                            "❌ Kanalni topib bo'lmadi. Bot kanalda admin ekanini tekshiring "
+                            "yoki <code>-100... https://t.me/+havola</code> ko'rinishida yuboring.",
+                            reply_markup=fsub_kb()
+                        )
+                    title = str(chat_ref)
+                    cid_store = str(chat_ref)
+                q("INSERT OR REPLACE INTO force_channels(chat_id, title, link, kind) VALUES(?,?,?,?)",
+                  cid_store, title, invite_link, kind)
+                return await m.answer(f"✅ Kanal qo'shildi: <b>{html.escape(title)}</b>", reply_markup=fsub_kb())
+        except Exception:
+            return await m.answer("❌ Format noto'g'ri, qaytadan urining.", reply_markup=ADMIN_KB)
+
     if uid in editing_oferta:
         editing_oferta.discard(uid)
-        (BASE / "oferta.txt").write_text(m.text.strip(), encoding="utf-8")
+        (BASE / "oferta.txt").write_text(raw_text, encoding="utf-8")
         return await m.answer("✅ Oferta yangilandi. Endi foydalanuvchilardan yangi ofertani qabul qilish so'raladi.")
     if uid in broadcasting:
         broadcasting.discard(uid)
@@ -579,14 +960,14 @@ async def on_text(m: Message, bot: Bot):
         return await m.answer("Oldingi yuklash tugashini kuting.")
     download_id = reserve(uid)
     if download_id is None:
-        return await m.answer("Balans tugagan.", reply_markup=kb([("⭐ Sotib olish", "buy")]))
+        return await m.answer("Balans tugagan.", reply_markup=kb([("💳 Sotib olish", "buy")]))
     busy.add(uid)
     success = False
     status = None
     try:
         status = await m.answer("⏳ Navbatda...")
         async with slots:
-            await save_post(uid, session, *link, m.text.strip(), status)
+            await save_post(uid, session, *link, raw_text, status)
         success = True
         await status.edit_text("✅ Saved Messages'ga yuborildi.")
     except UserError as e:
@@ -680,8 +1061,8 @@ async def main():
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
     oferta()  # fayl borligini ishga tushishda tekshirish
     dp = Dispatcher()
-    router.message.middleware(require_oferta)
-    router.callback_query.middleware(require_oferta)
+    router.message.middleware(require_access)
+    router.callback_query.middleware(require_access)
     dp.include_router(router)
     await dp.start_polling(bot)
 
