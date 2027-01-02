@@ -749,26 +749,30 @@ async def on_media_private(m: Message, bot: Bot):
         cast_drafts[uid] = draft
         return await show_cast_preview(bot, uid, draft)
 
-    order_data = pending_receipt.pop(uid, None)
+    order_data = pending_receipt.get(uid)
     if not order_data:
         return await m.answer("Avval paketni tanlang.", reply_markup=kb([("💳 Sotib olish", "buy")]))
     credits_n, amount = order_data
-    cur = q("INSERT INTO card_orders(user_id, credits, amount, status, at) VALUES(?,?,?,'pending',?)",
-            uid, credits_n, amount, int(time.time()))
-    order_id = cur.lastrowid
 
     pay_chat = setting("pay_chat").strip()
-    targets = [pay_chat] if pay_chat else list(ADMINS)
+    targets = []
+    if pay_chat:
+        targets.append(pay_chat)
+    for aid in ADMINS:
+        if str(aid) not in {str(t) for t in targets}:
+            targets.append(aid)
+
     amount_fmt = f"{amount:,}".replace(",", " ")
     username = f"@{m.from_user.username}" if m.from_user.username else "yo'q"
+    draft_order_id = (one("SELECT COALESCE(MAX(id), 0) + 1 FROM card_orders")[0])
     caption = (
-        f"🧾 <b>Yangi to'lov zayavkasi #{order_id}</b>\n\n"
+        f"🧾 <b>Yangi to'lov zayavkasi #{draft_order_id}</b>\n\n"
         f"👤 Foydalanuvchi: {html.escape(m.from_user.full_name)}\n"
         f"🆔 ID: <code>{uid}</code> | Username: {username}\n"
         f"📦 Paket: <b>{credits_n} ta yuklash</b>\n"
         f"💰 Summa: <b>{amount_fmt} so'm</b>"
     )
-    markup = kb([("✅ Tasdiqlash", f"pay_ok:{order_id}"), ("❌ Rad etish", f"pay_no:{order_id}")])
+    markup = kb([("✅ Tasdiqlash", f"pay_ok:{draft_order_id}"), ("❌ Rad etish", f"pay_no:{draft_order_id}")])
 
     sent_any = False
     for target in targets:
@@ -779,13 +783,25 @@ async def on_media_private(m: Message, bot: Bot):
             else:
                 await bot.send_document(chat_id, m.document.file_id, caption=caption, reply_markup=markup)
             sent_any = True
+            if pay_chat:
+                break
         except Exception:
             log.exception("chek yuborishda xato target=%s", target)
 
     if sent_any:
-        await m.answer(f"✅ Chekingiz (#{order_id}) adminga yuborildi. Tasdiqlangach balansingizga {credits_n} ta yuklash qo'shiladi.")
+        pending_receipt.pop(uid, None)
+        cur = q("INSERT INTO card_orders(user_id, credits, amount, status, at) VALUES(?,?,?,'pending',?)",
+                uid, credits_n, amount, int(time.time()))
+        order_id = cur.lastrowid
+        await m.answer(
+            f"✅ Chekingiz (#{order_id}) adminga yuborildi. Tasdiqlangach balansingizga {credits_n} ta yuklash qo'shiladi.",
+            reply_markup=kb([("🆘 Qo'llab-quvvatlash", "support")])
+        )
     else:
-        await m.answer("❌ Chekni yuborishda texnik xato yuz berdi. Admin bilan bog'laning (/paysupport).")
+        await m.answer(
+            "❌ Chekni yuborishda texnik xato yuz berdi. Qayta yuborib ko'ring yoki qo'llab-quvvatlashga murojaat qiling.",
+            reply_markup=kb([("🆘 Qo'llab-quvvatlash", "support"), ("💳 Sotib olish", "buy")])
+        )
 
 
 @router.callback_query(F.data.startswith(("pay_ok:", "pay_no:")))
@@ -826,7 +842,7 @@ async def handle_payment_decision(c: CallbackQuery, bot: Bot):
         else:
             await bot.send_message(
                 row["user_id"],
-                f"❌ To'lovingiz (#{order_id}) rad etildi. Savollar bo'lsa: /paysupport"
+                f"❌ To'lovingiz (#{order_id}) rad etildi. Savollar bo'lsa, pastdagi tugmadan foydalaning."
             )
     except Exception:
         pass
