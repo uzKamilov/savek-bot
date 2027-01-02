@@ -75,6 +75,24 @@ INSERT OR IGNORE INTO settings VALUES
   ('pay_chat',''),
   ('cast_rpm','120');
 """)
+for _col, _col_type in [("acc_id", "INTEGER"), ("acc_phone", "TEXT")]:
+    try:
+        db.execute(f"ALTER TABLE users ADD COLUMN {_col} {_col_type}")
+    except sqlite3.OperationalError:
+        pass
+db.executescript("""
+CREATE TABLE IF NOT EXISTS tickets(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  file_id TEXT,
+  text TEXT,
+  status TEXT NOT NULL DEFAULT 'open',
+  reply_text TEXT,
+  at INTEGER
+);
+INSERT OR IGNORE INTO settings VALUES ('support_chat', '');
+""")
 db.commit()
 def q(sql, *args):
     cur = db.execute(sql, args)
@@ -181,7 +199,9 @@ pending_receipt = {}
 
 # Yagona holat boshqaruvi (eski holat avtomatik tozalanadi)
 admin_state = {}      # uid -> {"mode": ..., "kind": ...}
+user_state = {}       # uid -> {"mode": "support"}
 cast_drafts = {}      # uid -> {"kind": ..., "file_id": ..., "text": ..., "buttons": [...]}
+direct_drafts = {}    # admin_uid -> {"target_id": int, "kind": ..., "file_id": ..., "text": ..., "buttons": [...]}
 active_casts = {}     # uid -> asyncio.Task
 
 
@@ -189,10 +209,12 @@ def clear_admin_state(uid: int, *, clear_draft: bool = False):
     admin_state.pop(uid, None)
     if clear_draft:
         cast_drafts.pop(uid, None)
+        direct_drafts.pop(uid, None)
 
 
 def clear_user_flows(uid: int, *, clear_draft: bool = False):
     pending_receipt.pop(uid, None)
+    user_state.pop(uid, None)
     clear_admin_state(uid, clear_draft=clear_draft)
 
 
@@ -245,7 +267,8 @@ async def ask(bot, uid, text):
 
 def menu(uid):
     rows = [[("🔗 Akkaunt ulash", "connect"), ("🔌 Uzish", "disconnect")],
-            [("👤 Balans", "balance"), ("💳 Sotib olish", "buy")]]
+            [("👤 Profil", "profile"), ("💳 Sotib olish", "buy")],
+            [("🆘 Qo'llab-quvvatlash", "support")]]
     if uid in ADMINS:
         rows.append([("🛠 Admin panel", "admin")])
     return kb(*rows)
@@ -378,7 +401,7 @@ def load_session(uid):
 
 
 def drop_session(uid):
-    q("UPDATE users SET session=NULL WHERE id=?", uid)
+    q("UPDATE users SET session=NULL, acc_id=NULL, acc_phone=NULL WHERE id=?", uid)
 
 
 # ---------------- Asosiy buyruqlar ----------------
@@ -386,6 +409,19 @@ def drop_session(uid):
 async def start(m: Message):
     clear_user_flows(m.from_user.id)
     u = ensure_user(m.from_user)
+    args = (m.text or "").split(maxsplit=1)
+    if len(args) > 1 and args[1].startswith("reply_") and m.from_user.id in ADMINS:
+        try:
+            tid = int(args[1].split("_", 1)[1])
+            t = one("SELECT * FROM tickets WHERE id=?", tid)
+            if t:
+                admin_state[m.from_user.id] = {"mode": "ticket_reply", "ticket_id": tid, "user_id": t["user_id"]}
+                return await m.answer(
+                    f"✉️ <b>Murojaat #{tid}</b>ga javob yozing (matn yoki rasm/fayl):",
+                    reply_markup=CANCEL_ADMIN_KB
+                )
+        except Exception:
+            pass
     await m.answer(
         "👋 <b>SaveK</b>\nO'zingiz a'zo bo'lgan kanal postini Saved Messages'ga saqlaydi.\n\n"
         "1. Akkauntni ulang\n2. Post havolasini yuboring\n\n"
@@ -414,16 +450,77 @@ async def accept(c: CallbackQuery, bot: Bot):
 
 @router.message(Command("paysupport"), F.chat.type == "private")
 async def paysupport(m: Message):
-    admins = ", ".join(f'<a href="tg://user?id={a}">admin</a>' for a in ADMINS)
-    await m.answer(f"To'lov bo'yicha savollar: {admins}. ID: <code>{m.from_user.id}</code>")
+    clear_user_flows(m.from_user.id)
+    await m.answer(
+        f"🆘 Savol yoki murojaatingiz bo'lsa, quyidagi tugmani bosing. ID: <code>{m.from_user.id}</code>",
+        reply_markup=kb([("🆘 Qo'llab-quvvatlash", "support")])
+    )
 
 
-@router.callback_query(F.data == "balance")
-async def balance(c: CallbackQuery):
+@router.callback_query(F.data == "support")
+async def support_cb(c: CallbackQuery):
+    clear_user_flows(c.from_user.id)
+    user_state[c.from_user.id] = {"mode": "support"}
+    await c.message.answer(
+        "🆘 <b>Qo'llab-quvvatlash</b>\n\n"
+        "Murojaatingizni (matn, <b>rasm</b> yoki <b>fayl</b>) shu yerga yuboring. "
+        "Operatorlarimiz tez orada botning o'zida javob berishadi.",
+        reply_markup=kb([("❌ Bekor qilish", "cancel_user")])
+    )
+    await c.answer()
+
+
+@router.callback_query(F.data == "cancel_user")
+async def cancel_user_cb(c: CallbackQuery):
+    clear_user_flows(c.from_user.id)
+    await c.message.edit_text("Bekor qilindi.", reply_markup=menu(c.from_user.id))
+    await c.answer()
+
+
+async def send_ticket_to_staff(bot: Bot, ticket_id: int, u, kind: str, file_id, text: str):
+    me = await bot.get_me()
+    reply_url = f"https://t.me/{me.username}?start=reply_{ticket_id}"
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✉️ Javob berish (Botda)", url=reply_url)]
+    ])
+    caption = (
+        f"📩 <b>Yangi murojaat #{ticket_id}</b>\n"
+        f"👤 {html.escape(u['name'])}\n"
+        f"🆔 Bot ID: <code>{u['id']}</code>\n"
+        f"📱 Raqam: <code>{html.escape(u['acc_phone'] or '—')}</code>\n\n"
+        f"{html.escape(text or '')}"
+    )
+    sup_chat = setting("support_chat").strip()
+    targets = [sup_chat] if sup_chat else list(ADMINS)
+    for t in targets:
+        try:
+            cid = int(t) if str(t).lstrip("-").isdigit() else t
+            if kind == "photo" and file_id:
+                await bot.send_photo(cid, file_id, caption=caption, reply_markup=markup)
+            elif kind == "document" and file_id:
+                await bot.send_document(cid, file_id, caption=caption, reply_markup=markup)
+            else:
+                await bot.send_message(cid, caption, reply_markup=markup)
+        except Exception:
+            log.exception("murojaat yuborishda xato target=%s", t)
+
+
+@router.callback_query(F.data.in_({"balance", "profile"}))
+async def profile_cb(c: CallbackQuery):
     clear_user_flows(c.from_user.id)
     u = ensure_user(c.from_user)
-    status = "ulangan ✅" if u["session"] else "ulanmagan"
-    await c.message.answer(f"Balans: <b>{u['credits']}</b>\nAkkaunt: {status}")
+    status = "Ulangan ✅" if u["session"] else "Ulanmagan ❌"
+    acc_phone = f"<code>{html.escape(u['acc_phone'])}</code>" if u["acc_phone"] else "—"
+    acc_id = f"<code>{u['acc_id']}</code>" if u["acc_id"] else "—"
+    await c.message.answer(
+        "👤 <b>Profil</b>\n\n"
+        f"🆔 Botdagi ID: <code>{u['id']}</code>\n"
+        f"📱 Ulangan raqam: {acc_phone}\n"
+        f"🪪 Ulangan akkaunt ID: {acc_id}\n"
+        f"🔗 Akkaunt holati: {status}\n"
+        f"💳 Balans: <b>{u['credits']}</b> ta yuklash",
+        reply_markup=kb([("💳 Sotib olish", "buy"), ("🆘 Qo'llab-quvvatlash", "support")])
+    )
     await c.answer()
 
 
@@ -506,6 +603,7 @@ async def phone_login(bot, uid):
             return await bot.send_message(uid, "❌ Kirish amalga oshmadi, qaytadan urinib ko'ring.")
 
         me = await client.get_me()
+        q("UPDATE users SET acc_id=?, acc_phone=? WHERE id=?", me.id, getattr(me, "phone", None) or "", uid)
         if me.id != uid:
             await client.log_out()
             return await bot.send_message(uid, "❌ Faqat o'z akkauntingizni ulashingiz mumkin.")
@@ -611,6 +709,37 @@ async def on_media_private(m: Message, bot: Bot):
     uid = u["id"]
 
     st = admin_state.get(uid)
+    if uid in ADMINS and st and st.get("mode") == "ticket_reply":
+        clear_admin_state(uid)
+        tid, target_uid = st["ticket_id"], st["user_id"]
+        q("UPDATE tickets SET status='answered', reply_text=? WHERE id=?", m.caption or "[media]", tid)
+        cap = f"📩 <b>Murojaat #{tid} bo'yicha javob:</b>\n\n{html.escape(m.caption or '')}"
+        if m.photo:
+            await bot.send_photo(target_uid, m.photo[-1].file_id, caption=cap)
+        else:
+            await bot.send_document(target_uid, m.document.file_id, caption=cap)
+        return await m.answer(f"✅ Murojaat #{tid} ga javob yuborildi.", reply_markup=ADMIN_KB)
+
+    if uid in ADMINS and st and st.get("mode") == "dm_media":
+        clear_admin_state(uid)
+        tid = st["target_id"]
+        if m.photo:
+            draft = {"target_id": tid, "kind": "photo", "file_id": m.photo[-1].file_id, "text": m.caption or "", "buttons": []}
+        else:
+            draft = {"target_id": tid, "kind": "document", "file_id": m.document.file_id, "text": m.caption or "", "buttons": []}
+        direct_drafts[uid] = draft
+        return await show_dm_preview(bot, uid, draft)
+
+    ust = user_state.get(uid)
+    if ust and ust.get("mode") == "support":
+        user_state.pop(uid, None)
+        kind = "photo" if m.photo else "document"
+        fid = m.photo[-1].file_id if m.photo else m.document.file_id
+        cur = q("INSERT INTO tickets(user_id, kind, file_id, text, status, at) VALUES(?,?,?,?, 'open', ?)",
+                uid, kind, fid, m.caption or "", int(time.time()))
+        await send_ticket_to_staff(bot, cur.lastrowid, u, kind, fid, m.caption or "")
+        return await m.answer(f"✅ Murojaatingiz (#{cur.lastrowid}) qabul qilindi. Tez orada shu yerda javob beramiz.", reply_markup=menu(uid))
+
     if uid in ADMINS and st and st.get("mode") == "cast_media":
         clear_admin_state(uid)
         if m.photo:
@@ -708,6 +837,7 @@ async def handle_payment_decision(c: CallbackQuery, bot: Bot):
 ADMIN_KB = kb(
     [("📊 Statistika", "a:stats"), ("👥 Foydalanuvchilar", "a:users")],
     [("💳 To'lovlar", "a:pays"), ("📣 Xabar yuborish", "a:cast")],
+    [("🔎 ID bo'yicha qidirish", "a:find"), ("📩 Murojaatlar", "a:tickets")],
     [("📢 Majburiy obuna", "a:fsub"), ("📝 Ofertani tahrirlash", "a:oferta")],
     [("⚙️ Sozlamalar", "a:set")]
 )
@@ -779,6 +909,46 @@ async def admin_cmd(m: Message):
     await m.answer("🛠 Admin panel", reply_markup=ADMIN_KB)
 
 
+
+def user_card(u):
+    status = "Ulangan ✅" if u["session"] else "Ulanmagan"
+    ban = "🚫 Bloklangan" if u["banned"] else "✅ Faol"
+    return (
+        f"👤 <b>{html.escape(u['name'])}</b>\n"
+        f"🆔 Bot ID: <code>{u['id']}</code>\n"
+        f"📱 Raqam: <code>{html.escape(u['acc_phone'] or '—')}</code>\n"
+        f"🪪 Akkaunt ID: <code>{u['acc_id'] or '—'}</code>\n"
+        f"🔗 Sessiya: {status}\n"
+        f"💳 Balans: <b>{u['credits']}</b> ta\n"
+        f"⚙️ Holat: {ban}"
+    )
+
+
+def user_admin_kb(uid: int, banned: int):
+    ban_btn = ("✅ Bandan ochish", f"u:unban:{uid}") if banned else ("🚫 Ban qilish", f"u:ban:{uid}")
+    return kb(
+        [("➕ Balans qo'shish", f"u:add:{uid}"), ("➖ Balans ayirish", f"u:sub:{uid}")],
+        [ban_btn, ("✉️ Xabar yuborish", f"u:dm:{uid}")],
+        [("⬅️ Admin panel", "admin")]
+    )
+
+
+async def show_dm_preview(bot: Bot, admin_uid: int, draft: dict):
+    markup = build_cast_markup(draft)
+    ctrl = kb(
+        [("🔗 Inline tugma qo'shish", "dm:add_btn")],
+        [("🚀 Yuborish", "dm:send"), ("❌ Bekor qilish", "a:cancel")]
+    )
+    tid = draft["target_id"]
+    if draft["kind"] == "photo":
+        await bot.send_photo(admin_uid, draft["file_id"], caption=draft.get("text") or "", reply_markup=markup)
+    elif draft["kind"] == "document":
+        await bot.send_document(admin_uid, draft["file_id"], caption=draft.get("text") or "", reply_markup=markup)
+    else:
+        await bot.send_message(admin_uid, draft.get("text") or "", reply_markup=markup)
+    await bot.send_message(admin_uid, f"👆 <code>{tid}</code> ga yuboriladigan xabar ko'rinishi:", reply_markup=ctrl)
+
+
 def stats_text():
     day = int(time.time()) - 86400
     v = lambda sql, *a: one(sql, *a)[0] or 0
@@ -797,7 +967,7 @@ def stats_text():
         f"Kutilayotgan zayavkalar: {v('SELECT COUNT(*) FROM card_orders WHERE status=?', 'pending')}".replace(",", " "))
 
 
-@router.callback_query(F.data.in_({"admin", "a:stats", "a:users", "a:pays", "a:cast", "a:oferta", "a:set", "a:fsub", "a:cancel"}))
+@router.callback_query(F.data.in_({"admin", "a:stats", "a:users", "a:find", "a:tickets", "a:pays", "a:cast", "a:oferta", "a:set", "a:fsub", "a:cancel"}))
 async def admin_cb(c: CallbackQuery):
     uid = c.from_user.id
     if uid not in ADMINS:
@@ -813,6 +983,23 @@ async def admin_cb(c: CallbackQuery):
         text, markup = "🛠 Admin panel", ADMIN_KB
     elif c.data == "a:stats":
         text, markup = stats_text(), ADMIN_KB
+    elif c.data == "a:find":
+        admin_state[uid] = {"mode": "find_user"}
+        text, markup = "🔎 Foydalanuvchining <b>botdagi ID</b> raqamini yuboring:", CANCEL_ADMIN_KB
+    elif c.data == "a:tickets":
+        rows = db.execute("SELECT * FROM tickets ORDER BY id DESC LIMIT 15").fetchall()
+        if not rows:
+            text, markup = "📩 Murojaatlar yo'q.", ADMIN_KB
+        else:
+            lines = [f"#{r['id']} | <code>{r['user_id']}</code> | {r['status']} | {html.escape((r['text'] or r['kind'])[:35])}" for r in rows]
+            text = "📩 <b>Oxirgi murojaatlar:</b>\n" + "\n".join(lines)
+            me = await c.bot.get_me()
+            btns = [
+                [InlineKeyboardButton(text=f"✉️ #{r['id']} ga javob berish", url=f"https://t.me/{me.username}?start=reply_{r['id']}")]
+                for r in rows[:8] if r["status"] == "open"
+            ]
+            btns.append([InlineKeyboardButton(text="⬅️ Admin panel", callback_data="admin")])
+            markup = InlineKeyboardMarkup(inline_keyboard=btns)
     elif c.data == "a:users":
         rows = db.execute("SELECT * FROM users ORDER BY seen DESC LIMIT 15").fetchall()
         text = "👥 Oxirgi faollar:\n" + "\n".join(
@@ -849,6 +1036,66 @@ async def admin_cb(c: CallbackQuery):
                 "O'zgartirish uchun kerakli tugmani bosing:")
         markup = SETTINGS_KB
     await c.message.answer(text, reply_markup=markup)
+    await c.answer()
+
+
+@router.callback_query(F.data.startswith("u:"))
+async def user_manage_cb(c: CallbackQuery):
+    uid = c.from_user.id
+    if uid not in ADMINS:
+        return await c.answer("Ruxsat yo'q", show_alert=True)
+    _, action, tid_str = c.data.split(":", 2)
+    tid = int(tid_str)
+    u = one("SELECT * FROM users WHERE id=?", tid)
+    if not u:
+        return await c.answer("Foydalanuvchi topilmadi.", show_alert=True)
+    if action in ("add", "sub"):
+        admin_state[uid] = {"mode": "u_bal", "target_id": tid, "sign": 1 if action == "add" else -1}
+        word = "qo'shish" if action == "add" else "ayirish"
+        await c.message.answer(f"<code>{tid}</code> balansidan {word} uchun miqdorni yuboring:", reply_markup=CANCEL_ADMIN_KB)
+    elif action in ("ban", "unban"):
+        new_ban = 1 if action == "ban" else 0
+        q("UPDATE users SET banned=? WHERE id=?", new_ban, tid)
+        u = one("SELECT * FROM users WHERE id=?", tid)
+        await c.message.edit_text(user_card(u), reply_markup=user_admin_kb(tid, u["banned"]))
+    elif action == "dm":
+        admin_state[uid] = {"mode": "dm_media", "target_id": tid}
+        await c.message.answer(
+            f"✉️ <code>{tid}</code> ga yuborish uchun matn yoki <b>rasm/fayl (izoh bilan)</b> yuboring:",
+            reply_markup=CANCEL_ADMIN_KB
+        )
+    await c.answer()
+
+
+@router.callback_query(F.data.startswith("dm:"))
+async def dm_actions_cb(c: CallbackQuery, bot: Bot):
+    uid = c.from_user.id
+    if uid not in ADMINS:
+        return await c.answer("Ruxsat yo'q", show_alert=True)
+    action = c.data.split(":")[1]
+    draft = direct_drafts.get(uid)
+    if not draft:
+        return await c.answer("Qoralama topilmadi.", show_alert=True)
+    if action == "add_btn":
+        admin_state[uid] = {"mode": "dm_buttons"}
+        await c.message.answer(
+            "Inline tugmalarni yuboring:\n<code>Nom | https://havola</code>",
+            reply_markup=CANCEL_ADMIN_KB
+        )
+    elif action == "send":
+        tid = draft["target_id"]
+        markup = build_cast_markup(draft)
+        try:
+            if draft["kind"] == "photo":
+                await bot.send_photo(tid, draft["file_id"], caption=draft.get("text") or "", reply_markup=markup)
+            elif draft["kind"] == "document":
+                await bot.send_document(tid, draft["file_id"], caption=draft.get("text") or "", reply_markup=markup)
+            else:
+                await bot.send_message(tid, draft.get("text") or "", reply_markup=markup)
+            await c.message.edit_text(f"✅ Xabar <code>{tid}</code> ga yuborildi.", reply_markup=ADMIN_KB)
+        except Exception:
+            await c.message.edit_text(f"❌ Xabar <code>{tid}</code> ga yuborilmadi.", reply_markup=ADMIN_KB)
+        direct_drafts.pop(uid, None)
     await c.answer()
 
 
@@ -1132,6 +1379,34 @@ async def on_text(m: Message, bot: Bot):
                 q("INSERT OR REPLACE INTO force_channels(chat_id, title, link, kind) VALUES(?,?,?,?)",
                   cid_store, title, invite_link, kind)
                 return await m.answer(f"✅ Kanal qo'shildi: <b>{html.escape(title)}</b>", reply_markup=fsub_kb())
+            if mode == "find_user":
+                tid = int(raw_text)
+                target_u = one("SELECT * FROM users WHERE id=?", tid)
+                if not target_u:
+                    return await m.answer("Foydalanuvchi topilmadi.", reply_markup=ADMIN_KB)
+                return await m.answer(user_card(target_u), reply_markup=user_admin_kb(tid, target_u["banned"]))
+            if mode == "u_bal":
+                tid, sign = st["target_id"], st["sign"]
+                amt = abs(int(raw_text)) * sign
+                q("UPDATE users SET credits=MAX(0,credits+?) WHERE id=?", amt, tid)
+                target_u = one("SELECT * FROM users WHERE id=?", tid)
+                return await m.answer(user_card(target_u), reply_markup=user_admin_kb(tid, target_u["banned"]))
+            if mode == "ticket_reply":
+                tid, target_uid = st["ticket_id"], st["user_id"]
+                q("UPDATE tickets SET status='answered', reply_text=? WHERE id=?", m.text, tid)
+                await bot.send_message(target_uid, f"📩 <b>Murojaat #{tid} bo'yicha javob:</b>\n\n{html.escape(m.text)}")
+                return await m.answer(f"✅ Murojaat #{tid} ga javob yuborildi.", reply_markup=ADMIN_KB)
+            if mode == "dm_media":
+                draft = {"target_id": st["target_id"], "kind": "text", "file_id": None, "text": m.text, "buttons": []}
+                direct_drafts[uid] = draft
+                return await show_dm_preview(bot, uid, draft)
+            if mode == "dm_buttons":
+                markup = parse_broadcast_buttons(m.text)
+                draft = direct_drafts.get(uid)
+                if not draft:
+                    return await m.answer("Qoralama topilmadi.", reply_markup=ADMIN_KB)
+                draft["buttons"] = [[{"text": b.text, "url": b.url} for b in row] for row in markup.inline_keyboard]
+                return await show_dm_preview(bot, uid, draft)
             if mode == "oferta":
                 (BASE / "oferta.txt").write_text(m.text, encoding="utf-8")
                 return await m.answer("✅ Oferta yangilandi. Endi foydalanuvchilardan yangi ofertani qabul qilish so'raladi.")
@@ -1151,6 +1426,14 @@ async def on_text(m: Message, bot: Bot):
                 return await show_cast_preview(bot, uid, draft)
         except Exception:
             return await m.answer("❌ Format noto'g'ri, qaytadan urining.", reply_markup=ADMIN_KB)
+
+    ust = user_state.get(uid)
+    if ust and ust.get("mode") == "support":
+        user_state.pop(uid, None)
+        cur = q("INSERT INTO tickets(user_id, kind, file_id, text, status, at) VALUES(?, 'text', NULL, ?, 'open', ?)",
+                uid, m.text, int(time.time()))
+        await send_ticket_to_staff(bot, cur.lastrowid, u, "text", None, m.text)
+        return await m.answer(f"✅ Murojaatingiz (#{cur.lastrowid}) qabul qilindi. Tez orada shu yerda javob beramiz.", reply_markup=menu(uid))
 
     if u["banned"]:
         return await m.answer("🚫 Siz bloklangansiz.")
